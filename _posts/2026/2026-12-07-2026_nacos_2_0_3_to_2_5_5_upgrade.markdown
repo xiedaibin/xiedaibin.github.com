@@ -1,0 +1,762 @@
+---
+layout: post
+title: "Nacos 2.0.3 平滑升级 2.5.5 实战总结：版本选型、深度避坑与生产灰度落地"
+categories: [技术]
+tags: [Nacos, MySQL, SQL, OOM, Docker, SDK, v2.5, gRPC]
+---
+
+
+> 本文记录一次将生产及开发环境的 **Nacos 2.0.3** 平滑升级至 **Nacos 2.5.5** 的完整实践，涵盖架构选型（为什么不直接上 3.x）、真实踩坑复盘（16GB 隐藏磁盘占用、MySQL 8.x 认证、空表隐性 SQL 字段、低配机内存防 OOM 等）、以及 **Docker Compose（`network_mode: host`）** 与 **裸机原地切换** 两种生产级落地方案。
+
+---
+
+## 一、版本选型：为什么选择 `2.5.5` 而不是直接上 `3.3.0`？
+
+在规划升级时，Nacos 官方同时维护两条最新稳定线（均于 2026 年 10 月末发布更新）：**`2.5.5`**（2.x 长期维护稳定版）与 **`3.3.0`**（3.x 最新主干版）。
+
+经过评估上游微服务 SDK 与宿主机资源后，我们最终选择了 **`v2.5.5`**，原因如下：
+
+| 评估维度 | Nacos `2.5.5`（最终选择） | Nacos `3.3.0`（暂不直接跨代升级） |
+| :--- | :--- | :--- |
+| **客户端兼容** | 完整保留 `9848` gRPC 与 `/nacos/v1/...` HTTP OpenAPI，老版本客户端（如 `nacos-sdk-csharp 1.2.x`、早期 Spring Cloud Alibaba）**零改造直连** | 自 3.2.0 起主发行版**剥离 v1/v2 HTTP OpenAPI**（需外挂 `nacos-api-legacy-adapter` 插件），老 SDK 鉴权接口存在不兼容风险 |
+| **端口与架构** | 单容器/单进程，控制台与接口共用 `8848`（`/nacos`），运维习惯不变 | 控制台独立拆分至 `8080` 端口（官方推荐 `console` + `server` 双容器部署） |
+| **运行时与内存** | 基于 **Java 8+**，低配服务器可压至 `128m`～`512m` 堆 | 强制 **Java 17+**，新增 AI/MCP 等模块，内存基线更高 |
+| **数据库变更** | 仅需对 3 张表增量补列并新建 1 张 `config_info_gray` 表 | 需额外迁移并新建 6 张 `ai_resource_*` 表，且移除了部分 2.x 兼容迁移逻辑 |
+
+**选型结论**：如果核心诉求是“修复安全漏洞 + 提升稳定性 + 不动现有业务代码”，`2.5.5` 是投入产出比和稳定性最高的选择；待后续所有客户端 SDK 完成升级且机器资源充裕时，再向 3.x 演进。
+
+---
+
+## 二、升级前必踩的 5 个真实“深坑”
+
+在真正动手升级前，我们在测试验证与预演阶段排查出以下几个极易导致生产故障的细节：
+
+### 坑 1：单机版 `data/` 目录莫名膨胀到 16GB（RocksDB `LOG.old.*`）
+即使运行在 `-m standalone` 单机模式，Nacos 2.x 内部仍会为服务元数据（`naming_instance_metadata`、`naming_persistent_service_v2`、`naming_service_metadata`）启动单节点 **JRaft + RocksDB**。  
+长期运行后，2.0.3 的 RocksDB 会不断归档滚动大量纯文本调试日志 `LOG.old.<时间戳>`，几年下来轻松吃掉十几个 GB（而真正的元数据快照只有几 KB）。
+
+* **避坑操作**：
+  1. 磁盘紧张时**严禁直接 `cp -r` 备份整个 `nacos` 目录**，否则极易把根分区写满；
+  2. 清理前先确认占用分布，仅可删除已归档的 `LOG.old.*`（**运行中切勿删除 `000xxx.log`、`*.sst`、`CURRENT`、`MANIFEST-*`、`LOCK` 等核心文件**）：
+     ```bash
+     # 1. 先核查各子目录与 LOG.old.* 总量
+     du -sh /usr/local/nacos/data/* /usr/local/nacos/data/protocol/raft/*/* 2>/dev/null
+     find /usr/local/nacos/data/protocol/raft -type f -name 'LOG.old.*' -exec du -ch {} + | tail -n 5
+
+     # 2. 确认无误后清理历史文本日志
+     find /usr/local/nacos/data/protocol/raft -type f -name 'LOG.old.*' -delete
+     ```
+  3. **额外注意**：Nacos `2.5.5` 首次冷启动时，会在 `data/protocol/raft/` 下为 4 个 Raft 组各预分配约 `145MB` 空间（合计约 **`580MB`**），升级前务必给磁盘留足至少 `1.2GB` 以上的安全余量。
+
+---
+
+### 坑 2：MySQL 8.x 驱动 `caching_sha2_password` 握手失败
+当后端数据库为 MySQL 8.0 / 8.4 且账号使用 `caching_sha2_password` 插件时，Nacos 2.5.5 内置的新版 MySQL 驱动在 `useSSL=false` 模式下**必须**显式添加 `allowPublicKeyRetrieval=true`，否则启动必报 `Public Key Retrieval is not allowed`。
+
+```properties
+db.url.0=jdbc:mysql://<db-host>:3306/nacos_config?characterEncoding=utf8&connectTimeout=3000&socketTimeout=5000&autoReconnect=true&useUnicode=true&useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
+```
+*(注：保持 `serverTimezone` 与原库一致，避免历史 `gmt_modified` 时间口径发生偏移。)*
+
+---
+
+### 坑 3：空表 `config_info_beta` 也要补字段！
+Nacos `2.5.0+` 重构了灰度配置架构，新增了 `config_info_gray` 表。很多同学以为旧表 `config_info_beta` 既然没有数据（0 行）就可以忽略不改。  
+但实测核对 Nacos `2.5.5` 源码（`ExternalConfigInfoBetaPersistServiceImpl`）发现，兼容层查询依然引用了 `config_info_beta.encrypted_data_key` 列！因此 **`config_info`、`config_info_beta`、`his_config_info` 三张表必须同步补列**，再新建 `config_info_gray`：
+
+```sql
+USE `nacos_config`;
+
+-- 1. 主配置表补齐密钥字段
+ALTER TABLE `config_info`
+  ADD COLUMN `encrypted_data_key` varchar(1024) NOT NULL DEFAULT '' COMMENT '密钥' AFTER `c_schema`;
+
+-- 2. 旧灰度表补齐密钥字段（即使 0 行也必须加，兼容查询仍会读取）
+ALTER TABLE `config_info_beta`
+  ADD COLUMN `encrypted_data_key` varchar(1024) NOT NULL DEFAULT '' COMMENT '密钥' AFTER `tenant_id`;
+
+-- 3. 历史表补齐密钥与灰度审计字段
+ALTER TABLE `his_config_info`
+  ADD COLUMN `encrypted_data_key` varchar(1024) NOT NULL DEFAULT '' COMMENT '密钥' AFTER `tenant_id`,
+  ADD COLUMN `publish_type` varchar(50) DEFAULT 'formal' COMMENT 'publish type gray or formal' AFTER `encrypted_data_key`,
+  ADD COLUMN `gray_name` varchar(50) DEFAULT NULL COMMENT 'gray name' AFTER `publish_type`,
+  ADD COLUMN `ext_info` longtext DEFAULT NULL COMMENT 'ext info' AFTER `gray_name`;
+
+-- 4. 新建 2.5.0+ 统一灰度配置表
+CREATE TABLE IF NOT EXISTS `config_info_gray` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT 'id',
+  `data_id` varchar(255) NOT NULL COMMENT 'data_id',
+  `group_id` varchar(128) NOT NULL COMMENT 'group_id',
+  `content` longtext NOT NULL COMMENT 'content',
+  `md5` varchar(32) DEFAULT NULL COMMENT 'md5',
+  `src_user` text COMMENT 'src_user',
+  `src_ip` varchar(100) DEFAULT NULL COMMENT 'src_ip',
+  `gmt_create` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT 'gmt_create',
+  `gmt_modified` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT 'gmt_modified',
+  `app_name` varchar(128) DEFAULT NULL COMMENT 'app_name',
+  `tenant_id` varchar(128) DEFAULT '' COMMENT 'tenant_id',
+  `gray_name` varchar(128) NOT NULL COMMENT 'gray_name',
+  `gray_rule` text NOT NULL COMMENT 'gray_rule',
+  `encrypted_data_key` varchar(256) NOT NULL DEFAULT '' COMMENT 'encrypted_data_key',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_configinfogray_datagrouptenantgray` (`data_id`,`group_id`,`tenant_id`,`gray_name`),
+  KEY `idx_dataid_gmt_modified` (`data_id`,`gmt_modified`),
+  KEY `idx_gmt_modified` (`gmt_modified`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8 COMMENT='config_info_gray';
+```
+
+---
+
+### 坑 4：鉴权配置属性改名与默认值禁用
+从 Nacos `2.2.x` 起安全策略收紧，**不能直接把 2.0.3 的 `application.properties` 原封不动覆盖过去**：
+1. **属性名变更**：
+   - `nacos.core.auth.default.token.secret.key` ➔ **`nacos.core.auth.plugin.nacos.token.secret.key`**
+   - `nacos.core.auth.default.token.expire.seconds` ➔ **`nacos.core.auth.plugin.nacos.token.expire.seconds`**
+2. **密钥强度要求**：Token Secret Key 必须是 Base64 编码且解码后 **>= 32 字节**（可通过 `openssl rand -base64 32` 生成，若原 2.0.3 已使用 44 位有效 Base64 密钥则可直接沿用）。
+3. **禁用默认节点凭证**：`nacos.core.auth.server.identity.key` 与 `value` 在开启鉴权后不可再留空或使用公开的默认值 `serverIdentity` / `security`，需改为自定义的随机字符串（单机模式下，正常业务客户端仍走账号密码登录获取 JWT，不受此项改动影响）。
+
+---
+
+### 坑 5：内存控制与多网卡绑定
+- **低配服务器防 OOM**：Nacos 2.5.5 裸机 `startup.sh` 单机默认 `-Xms512m -Xmx512m`，Docker 官方镜像默认更是 **`1g`**。在 2GB 左右甚至无 Swap 的云主机上，必须显式调低堆内存：
+  - 裸机方式：在 `bin/startup.sh` 顶部注入 `export CUSTOM_NACOS_MEMORY="-Xms128m -Xmx128m -Xmn32m"`（若非登录 Shell 调用，同时显式导出 `JAVA_HOME`）；
+  - Docker 方式：`.env` 配置 `JVM_XMS=512m`、`JVM_XMX=512m`、`JVM_XMN=256m`，并搭配 `mem_limit: 1024m` 做 Cgroup 硬隔离。
+- **Docker `network_mode: host` 多网卡**：若宿主机上存在 `docker0`（`172.17.0.1`）等虚拟网桥，使用 `host` 网络模式时必须设置 `NACOS_SERVER_IP=<宿主机内网IP>` 和 `PREFERRED_NETWORKS=<内网网段前缀>`，防止 Nacos 误选虚拟网桥 IP。
+
+---
+
+## 三、推荐的标准化升级流程（先局部验证，再灰度切换）
+
+### 第一步：建立隔离的局部验证环境
+在动现网之前，建议先在测试库与闲置测试节点上跑一次真实业务联调：
+1. 在测试 MySQL 中从现网库克隆一份新库（例如 `nacos_config_255`）并执行上述升级 DDL；
+2. 用测试节点起一套 Nacos `2.5.5` 连向 `nacos_config_255`；
+3. 挑 **1 个测试微服务**，仅把配置的 `ServerAddresses` 指向测试节点，**账号密码、Namespace 保持完全不变**，验证服务注册、心跳、鉴权和动态配置推送全部正常。
+
+### 第二步：目标环境落地（按主机条件二选一）
+
+#### 方案 A：Docker Compose 部署（适合与同机容器统一管理、内存 >= 2.8GB 主机）
+采用 `network_mode: host`，既拥有容器的生命周期管理、日志轮转与内存硬上限，又消除 `veth`/NAT 转发开销：
+
+```yaml
+# docker-compose.yml（参考模板）
+version: "3.8"
+
+services:
+  nacos:
+    image: nacos/nacos-server:v2.5.5
+    container_name: nacos-server
+    restart: unless-stopped
+    network_mode: host
+    mem_limit: 1024m
+    env_file:
+      - ./.env
+    volumes:
+      - ./logs:/home/nacos/logs
+      - ./data:/home/nacos/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8848/nacos/v1/console/health/readiness"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "3"
+```
+
+对应 `.env` 核心参数（敏感凭据切勿入库）：
+```env
+MODE=standalone
+PREFER_HOST_MODE=ip
+NACOS_SERVER_IP=<宿主机内网IP>
+PREFERRED_NETWORKS=<内网网段前缀，如 192.168.1>
+TZ=Asia/Shanghai
+
+JVM_XMS=512m
+JVM_XMX=512m
+JVM_XMN=256m
+
+SPRING_DATASOURCE_PLATFORM=mysql
+MYSQL_SERVICE_HOST=<MySQL地址>
+MYSQL_SERVICE_PORT=3306
+MYSQL_SERVICE_DB_NAME=nacos_config
+MYSQL_SERVICE_USER=<DB用户名>
+MYSQL_SERVICE_PASSWORD=<DB密码>
+MYSQL_SERVICE_DB_PARAM=characterEncoding=utf8&connectTimeout=3000&socketTimeout=5000&autoReconnect=true&useUnicode=true&useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
+
+NACOS_AUTH_ENABLE=true
+NACOS_AUTH_CACHE_ENABLE=true
+NACOS_AUTH_USER_AGENT_AUTH_WHITE_ENABLE=false
+NACOS_AUTH_TOKEN=<Base64编码>=
+NACOS_AUTH_IDENTITY_KEY=<自定义Key>
+NACOS_AUTH_IDENTITY_VALUE=<随机字符串>
+```
+*(切换后注意注释原宿主机的 `rc.local` / `crontab` 自启脚本，避免重启后端口冲突。)*
+
+#### 方案 B：裸机原子切换（适合 1.7GB 内存无 Swap、未装 Compose 的轻量生产节点）
+1. **阶段 0（不停服预备）**：
+   - 全量备份数据库（RDS 快照或 `mysqldump --single-transaction --set-gtid-purged=OFF`）及原 `conf/`、`bin/startup.sh`；
+   - 预解压 `nacos-server-2.5.5.tar.gz` 到 staging 目录，基于 2.5.5 官方 `application.properties` 模板完成参数迁移，并在 `startup.sh` 顶部注入 `JAVA_HOME` 与 `CUSTOM_NACOS_MEMORY="-Xms128m -Xmx128m -Xmn32m"`。
+2. **阶段 1（短窗口停服切换，约 1～3 分钟）**：
+   - 执行 `shutdown.sh` 并确认进程退出、`8848/9848/9849/7848` 端口全释放；
+   - 执行数据库升级 DDL；
+   - 用 **`mv` 原子改名**切换目录（零磁盘复制开销，且原目录保留作冷备）：
+     ```bash
+     mv /usr/local/nacos /usr/local/nacos-2.0.3.bak.$(date +%F_%H%M%S)
+     mv /usr/local/nacos-2.5.5-staging /usr/local/nacos
+     ```
+   - 启动 `startup.sh -m standalone`，轮询就绪接口。
+
+---
+
+## 四、验收与应急回滚要点
+
+### 1. 上线后必查 4 项
+1. **就绪接口**：`curl http://<内网IP>:8848/nacos/v1/console/health/readiness` 返回 `OK`（HTTP 200）；
+2. **内存与参数**：`ps aux | grep nacos`（或 `docker stats`）确认 JVM 堆参数符合预期且宿主机可用内存健康；
+3. **控制台数据**：登录 `http://<内网IP>:8848/nacos`，核对命名空间数量、配置总数及修改历史功能正常；
+4. **客户端重连**：观察 `ss -tnp | grep -E ':(8848|9848) ' | grep ESTAB | wc -l` 与控制台“服务列表”，确认业务长连接已全部自动恢复。
+
+### 2. 秒级回滚机制
+得益于本次升级 DDL **只做增量加表/加列且均带安全默认值**（未修改或删除 2.0.3 原有列），即使发生了数据写入兼容性无关的异常，需要回退时：
+1. 停掉 `2.5.5` 进程（或 `docker-compose down`）；
+2. 用 `mv` 把 `/usr/local/nacos-2.0.3.bak.<时间戳>` 切回 `/usr/local/nacos`；
+3. 直接拉起 `2.0.3` 即可秒级恢复全部业务连接（通常无需等待全库回导；仅在确实发生脏数据时按需导入数据库备份）。
+
+---
+
+## 五、总结
+
+老版本 Nacos 2.0.x 升级到 2.5.5 并不复杂，真正的风险往往不在 Nacos 本身，而在于**宿主机磁盘/内存边界、MySQL 8.x 驱动参数、鉴权字段演进**以及**线上不中断验证机制**。遵循 **“先克隆库做局部联调 ➔ 再预演验证自动化脚本 ➔ 最后原子切换留好秒级退路”** 的节奏，即可稳妥完成生产无痛升级。
+
+---
+
+## 附录：裸机原子切换完整工程结构与脚本（脱敏可复用版）
+
+以下工程结构与脚本已在 CentOS 7.9（Python 2.7.5 + MySQL 8.x）环境实战验证通过。上传到服务器后记得先执行一次换行符清理与赋权：
+
+```bash
+sed -i 's/\r$//' scripts/*.sh sql/*.sql
+chmod +x scripts/*.sh
+```
+
+### 1. 工程目录结构
+
+```text
+nacos_upgrade_2.5.5/
+├── README.md                              # 升级说明与验收清单
+├── file/
+│   └── nacos-server-2.5.5.tar.gz          # 建议提前下载好放入此目录，脚本自动离线复用
+├── sql/
+│   └── 01_upgrade_2.0.3_to_2.5.5.sql      # 上文“坑 3”中的增量 DDL 脚本
+└── scripts/
+    ├── 01_precheck_and_backup.sh          # 阶段0：空间与库连通性检查、备份旧配置、预配 2.5.5（不停服）
+    ├── 02_execute_upgrade.sh              # 阶段1：停 2.0.3、防重检查、执行 DDL、mv 原子切换并启动 2.5.5
+    └── 03_rollback.sh                     # 应急回滚：停 2.5.5、秒级切回 2.0.3 目录并拉起
+```
+
+---
+
+### 2. `scripts/01_precheck_and_backup.sh`（阶段 0：不停服预检与配置迁移）
+
+> 核心设计：跳过 `data/` 大目录只备份 `conf/` 与 `startup.sh`；兼容 Python 2.7/3.x 无损解析含特殊字符的密码与密钥；自动基于 `2.5.5` 官方配置模板迁移参数并重命名鉴权属性。
+
+```bash
+#!/bin/bash
+# ==============================================================================
+# 阶段 0：升级前检查、数据库只读连通性验证、预配 Nacos 2.5.5 目录（不停服）
+# 使用前请先手工完成目标数据库全量备份，并按实际环境修改下方 JAVA_HOME_PATH
+# ==============================================================================
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+TARGET_VER="2.5.5"
+LOCAL_PKG="${SCRIPT_DIR}/../file/nacos-server-${TARGET_VER}.tar.gz"
+NACOS_HOME="/usr/local/nacos"
+STAGING_DIR="/usr/local/nacos-2.5.5-staging"
+JAVA_HOME_PATH="/usr/local/jdk1.8.0_xxx"   # <--- 按实际 JDK 路径修改
+JVM_MEMORY_OPT="-Xms128m -Xmx128m -Xmn32m" # <--- 低配主机按需保留，充裕主机可改 -Xms512m -Xmx512m -Xmn256m
+DOWNLOAD_URL="https://github.com/alibaba/nacos/releases/download/${TARGET_VER}/nacos-server-${TARGET_VER}.tar.gz"
+MIN_FREE_MB=1200
+
+TS=$(date +%F_%H%M%S)
+BACKUP_DIR="/root/nacos_upgrade_backup_${TS}"
+META_FILE="/root/.nacos_upgrade_latest_env"
+
+echo ">>> [1/6] 检查环境、命令依赖与磁盘余量..."
+if [ ! -f "${NACOS_HOME}/conf/application.properties" ]; then
+  echo "ERROR: 未找到 ${NACOS_HOME}/conf/application.properties" >&2
+  exit 1
+fi
+for bin in mysql tar curl python ss pgrep; do
+  command -v "$bin" >/dev/null 2>&1 || { echo "ERROR: 缺少依赖命令 $bin" >&2; exit 1; }
+done
+if [ ! -x "${JAVA_HOME_PATH}/bin/java" ]; then
+  echo "ERROR: 未找到 ${JAVA_HOME_PATH}/bin/java，请检查 JAVA_HOME_PATH 配置" >&2
+  exit 1
+fi
+
+AVAIL_MB=$(df -Pm / | awk 'NR==2 {print $4}')
+echo "    根分区可用空间: ${AVAIL_MB} MB (最低要求: ${MIN_FREE_MB} MB)"
+if [ "$AVAIL_MB" -lt "$MIN_FREE_MB" ]; then
+  echo "ERROR: 根分区可用空间不足 ${MIN_FREE_MB} MB！" >&2
+  echo "提示：请先检查并清理 /usr/local/nacos/data/protocol/raft/*/log/LOG.old.* 历史日志以释放空间后重试。" >&2
+  exit 1
+fi
+
+echo ">>> [2/6] 备份原 Nacos 2.0.3 配置文件与启动脚本（跳过大体积 data 目录）..."
+mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
+cp -a "${NACOS_HOME}/conf" "${BACKUP_DIR}/conf.2.0.3.bak"
+cp -a "${NACOS_HOME}/bin/startup.sh" "${BACKUP_DIR}/startup.sh.2.0.3.bak"
+
+echo ">>> [3/6] 验证 MySQL 连通性与当前表结构（只读，请确保升级前已手工完成全库备份）..."
+DB_ENV_OUT=$(python - "${NACOS_HOME}/conf/application.properties" <<'PY'
+# -*- coding: utf-8 -*-
+import sys, re
+try:
+    from shlex import quote as sh_quote
+except ImportError:
+    from pipes import quote as sh_quote
+
+props = {}
+with open(sys.argv[1], 'r') as f:
+    for line in f:
+        s = line.strip()
+        if not s or s.startswith('#') or '=' not in s:
+            continue
+        k, v = s.split('=', 1)
+        props[k.strip()] = v.strip()
+
+url = props.get('db.url.0', '')
+m = re.match(r'^jdbc:mysql://([^:/?]+)(?::(\d+))?/([^?]+)', url)
+if not m:
+    sys.stderr.write("ERROR: 无法解析 db.url.0\n")
+    sys.exit(1)
+host, port, db = m.group(1), m.group(2) or '3306', m.group(3)
+user = props.get('db.user.0', '')
+pw = props.get('db.password.0', '')
+if not user or not pw:
+    sys.stderr.write("ERROR: db.user.0 或 db.password.0 为空\n")
+    sys.exit(1)
+
+print("DB_HOST=" + sh_quote(host))
+print("DB_PORT=" + sh_quote(port))
+print("DB_NAME=" + sh_quote(db))
+print("DB_USER=" + sh_quote(user))
+print("DB_PASS=" + sh_quote(pw))
+PY
+)
+eval "$DB_ENV_OUT"
+
+export MYSQL_PWD="$DB_PASS"
+mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" -e "
+  SELECT VERSION() AS mysql_version,
+         (SELECT COUNT(*) FROM config_info) AS config_cnt,
+         (SELECT COUNT(*) FROM tenant_info) AS tenant_cnt;
+"
+HAS_GRAY=$(mysql -N -s -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" -e "
+  SELECT COUNT(*) FROM information_schema.TABLES
+  WHERE TABLE_SCHEMA='${DB_NAME}' AND TABLE_NAME='config_info_gray';
+")
+HAS_EDK=$(mysql -N -s -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" -e "
+  SELECT COUNT(*) FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA='${DB_NAME}' AND TABLE_NAME='config_info' AND COLUMN_NAME='encrypted_data_key';
+")
+unset MYSQL_PWD
+echo "    数据库连通正常 (config_info_gray=${HAS_GRAY}, config_info.encrypted_data_key=${HAS_EDK})"
+
+echo ">>> [4/6] 获取并校验 Nacos ${TARGET_VER} 安装包..."
+TAR_FILE="${BACKUP_DIR}/nacos-server-${TARGET_VER}.tar.gz"
+if [ -f "$LOCAL_PKG" ]; then
+  echo "    发现发布包 ${LOCAL_PKG}，直接复用..."
+  cp -f "$LOCAL_PKG" "$TAR_FILE"
+elif [ -f "/root/nacos-server-${TARGET_VER}.tar.gz" ]; then
+  echo "    发现 /root/nacos-server-${TARGET_VER}.tar.gz，直接复用..."
+  cp -f "/root/nacos-server-${TARGET_VER}.tar.gz" "$TAR_FILE"
+else
+  curl -fL --retry 3 --connect-timeout 15 -o "$TAR_FILE" "$DOWNLOAD_URL"
+fi
+tar -tzf "$TAR_FILE" >/dev/null
+echo "    安装包校验通过: $(du -sh "$TAR_FILE" | awk '{print $1}')"
+
+echo ">>> [5/6] 解压至预备目录并迁移配置..."
+rm -rf "$STAGING_DIR"
+TMP_EXTRACT="${BACKUP_DIR}/extract"
+mkdir -p "$TMP_EXTRACT"
+tar -xzf "$TAR_FILE" -C "$TMP_EXTRACT"
+mv "${TMP_EXTRACT}/nacos" "$STAGING_DIR"
+rmdir "$TMP_EXTRACT"
+
+# 1) 在 2.5.5 startup.sh 顶部显式注入 JAVA_HOME 与自定义堆内存参数
+python - "${STAGING_DIR}/bin/startup.sh" "$JAVA_HOME_PATH" "$JVM_MEMORY_OPT" <<'PY'
+# -*- coding: utf-8 -*-
+import sys
+p, java_home, mem_opt = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(p, 'r') as f:
+    txt = f.read()
+inject = (
+    '#!/bin/bash\n'
+    'export JAVA_HOME=%s\n'
+    'export CUSTOM_NACOS_MEMORY="%s"\n'
+) % (java_home, mem_opt)
+if txt.startswith('#!/bin/bash\n'):
+    txt = inject + txt[len('#!/bin/bash\n'):]
+else:
+    txt = inject + txt
+with open(p, 'w') as f:
+    f.write(txt)
+PY
+chmod +x "${STAGING_DIR}/bin/"*.sh
+
+# 2) 基于 2.5.5 官方 application.properties 模板迁移 2.0.3 现网参数
+python - "${NACOS_HOME}/conf/application.properties" "${STAGING_DIR}/conf/application.properties" <<'PY'
+# -*- coding: utf-8 -*-
+import sys, os, binascii
+
+old_path, new_path = sys.argv[1], sys.argv[2]
+old_props = {}
+with open(old_path, 'r') as f:
+    for line in f:
+        s = line.strip()
+        if not s or s.startswith('#') or '=' not in s:
+            continue
+        k, v = s.split('=', 1)
+        old_props[k.strip()] = v.strip()
+
+db_url = old_props['db.url.0']
+if 'allowPublicKeyRetrieval=' not in db_url:
+    db_url += ('&' if '?' in db_url else '?') + 'allowPublicKeyRetrieval=true'
+
+identity_val = 'prodIdentity_' + binascii.hexlify(os.urandom(12)).decode('ascii')
+
+updates = {
+    'server.servlet.contextPath': old_props.get('server.servlet.contextPath', '/nacos'),
+    'server.port': old_props.get('server.port', '8848'),
+    'spring.sql.init.platform': old_props.get('spring.datasource.platform', 'mysql'),
+    'db.num': old_props.get('db.num', '1'),
+    'db.url.0': db_url,
+    'db.user.0': old_props['db.user.0'],
+    'db.password.0': old_props['db.password.0'],
+    'db.pool.config.connectionTimeout': old_props.get('db.pool.config.connectionTimeout', '30000'),
+    'db.pool.config.validationTimeout': old_props.get('db.pool.config.validationTimeout', '10000'),
+    'db.pool.config.maximumPoolSize': old_props.get('db.pool.config.maximumPoolSize', '20'),
+    'db.pool.config.minimumIdle': old_props.get('db.pool.config.minimumIdle', '2'),
+    'server.tomcat.accesslog.enabled': old_props.get('server.tomcat.accesslog.enabled', 'true'),
+    'nacos.core.auth.system.type': old_props.get('nacos.core.auth.system.type', 'nacos'),
+    'nacos.core.auth.enabled': old_props.get('nacos.core.auth.enabled', 'true'),
+    'nacos.core.auth.caching.enabled': old_props.get('nacos.core.auth.caching.enabled', 'true'),
+    'nacos.core.auth.enable.userAgentAuthWhite': old_props.get('nacos.core.auth.enable.userAgentAuthWhite', 'false'),
+    'nacos.core.auth.plugin.nacos.token.expire.seconds': old_props.get('nacos.core.auth.default.token.expire.seconds', '18000'),
+    'nacos.core.auth.plugin.nacos.token.secret.key': old_props.get('nacos.core.auth.default.token.secret.key', ''),
+    'nacos.core.auth.server.identity.key': 'customServerIdentity',
+    'nacos.core.auth.server.identity.value': identity_val,
+    'nacos.istio.mcp.server.enabled': old_props.get('nacos.istio.mcp.server.enabled', 'false'),
+}
+
+with open(new_path, 'r') as f:
+    lines = f.readlines()
+
+applied = set()
+out_lines = []
+for raw in lines:
+    stripped = raw.strip()
+    check = stripped[1:].strip() if stripped.startswith('#') else stripped
+    if '=' in check and not check.startswith('*'):
+        k = check.split('=', 1)[0].strip()
+        if k in updates:
+            out_lines.append("%s=%s\n" % (k, updates[k]))
+            applied.add(k)
+            continue
+    out_lines.append(raw)
+
+missing = [k for k in updates if k not in applied]
+if missing:
+    out_lines.append("\n# --- Migrated from 2.0.3 ---\n")
+    for k in missing:
+        out_lines.append("%s=%s\n" % (k, updates[k]))
+
+with open(new_path, 'w') as f:
+    f.writelines(out_lines)
+PY
+chmod 600 "${STAGING_DIR}/conf/application.properties"
+
+echo ">>> [6/6] 核对生成的脱敏配置并写入状态记录..."
+grep -vE '^\s*(#|$)' "${STAGING_DIR}/conf/application.properties" | sed -E 's/(password|secret|token|key)(\.[^=]*)?=.*/\1\2=***REDACTED***/I'
+
+cat > "$META_FILE" <<EOF
+BACKUP_DIR='${BACKUP_DIR}'
+DB_HOST='${DB_HOST}'
+DB_PORT='${DB_PORT}'
+DB_NAME='${DB_NAME}'
+DB_USER='${DB_USER}'
+STAGING_DIR='${STAGING_DIR}'
+JAVA_HOME_PATH='${JAVA_HOME_PATH}'
+EOF
+chmod 600 "$META_FILE"
+
+echo "=================================================================="
+echo "阶段 0 已完成！现网 Nacos 2.0.3 仍在正常运行，未发生任何中断。"
+echo "旧配置备份: ${BACKUP_DIR}"
+echo "2.5.5 预备目录: ${STAGING_DIR}"
+echo "请确认已完成数据库手工备份，然后在维护窗口执行：bash ./02_execute_upgrade.sh"
+echo "=================================================================="
+```
+
+---
+
+### 3. `scripts/02_execute_upgrade.sh`（阶段 1：停旧服、升级库、原子切换与验收）
+
+```bash
+#!/bin/bash
+# ==============================================================================
+# 阶段 1：正式停服切换、升级数据库表结构并启动 Nacos 2.5.5
+# 说明：需先运行 01_precheck_and_backup.sh 成功，并确认已手工备份目标数据库
+# ==============================================================================
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+SQL_FILE="${SCRIPT_DIR}/../sql/01_upgrade_2.0.3_to_2.5.5.sql"
+META_FILE="/root/.nacos_upgrade_latest_env"
+NACOS_HOME="/usr/local/nacos"
+INTERNAL_IP="<宿主机内网IP>"   # <--- 按实际内网 IP 修改（如 192.168.1.x）
+
+if [ ! -f "$META_FILE" ]; then
+  echo "ERROR: 未找到 ${META_FILE}，请先执行 ./01_precheck_and_backup.sh" >&2
+  exit 1
+fi
+if [ ! -f "$SQL_FILE" ]; then
+  echo "ERROR: 未找到升级 SQL 文件 ${SQL_FILE}" >&2
+  exit 1
+fi
+
+# shellcheck disable=SC1090
+source "$META_FILE"
+
+if [ ! -d "$STAGING_DIR" ]; then
+  echo "ERROR: 预备目录 ${STAGING_DIR} 不存在，请重新执行 ./01_precheck_and_backup.sh" >&2
+  exit 1
+fi
+if [ ! -f "${NACOS_HOME}/conf/application.properties" ]; then
+  echo "ERROR: 未找到 ${NACOS_HOME}/conf/application.properties" >&2
+  exit 1
+fi
+
+echo "=================================================================="
+echo "即将执行 Nacos 升级切换："
+echo "  - 宿主机内网 IP : ${INTERNAL_IP}"
+echo "  - 现网目录      : ${NACOS_HOME} (将重命名保留，不删除)"
+echo "  - 目标版本      : Nacos 2.5.5 (${STAGING_DIR})"
+echo "  - 目标库        : ${DB_HOST}:${DB_PORT}/${DB_NAME}"
+echo "=================================================================="
+read -rp "确认已在维护窗口、已完成数据库备份且通知相关方，输入 YES 继续: " CONFIRM
+if [ "$CONFIRM" != "YES" ]; then
+  echo "已取消操作。"
+  exit 0
+fi
+
+# 从老配置安全读取 DB 密码
+DB_PASS=$(python - "${NACOS_HOME}/conf/application.properties" <<'PY'
+# -*- coding: utf-8 -*-
+import sys
+with open(sys.argv[1], 'r') as f:
+    for line in f:
+        s = line.strip()
+        if not s or s.startswith('#') or '=' not in s:
+            continue
+        k, v = s.split('=', 1)
+        if k.strip() == 'db.password.0':
+            print(v.strip())
+            break
+PY
+)
+if [ -z "$DB_PASS" ]; then
+  echo "ERROR: 无法读取 db.password.0" >&2
+  exit 1
+fi
+
+# 停旧服前先二次确认数据库连通性和防重复执行校验
+export MYSQL_PWD="$DB_PASS"
+mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" -e "SELECT 1;" >/dev/null
+HAS_GRAY=$(mysql -N -s -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" -e "
+  SELECT COUNT(*) FROM information_schema.TABLES
+  WHERE TABLE_SCHEMA='${DB_NAME}' AND TABLE_NAME='config_info_gray';
+")
+if [ "$HAS_GRAY" != "0" ]; then
+  unset MYSQL_PWD
+  echo "ERROR: 库 ${DB_NAME} 中已存在 config_info_gray 表，请核对是否已执行过升级 DDL，避免重复执行！" >&2
+  exit 1
+fi
+unset MYSQL_PWD
+
+STOPPED_OLD=0
+cleanup_on_err() {
+  unset MYSQL_PWD || true
+  echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
+  echo "ERROR: 升级过程中发生异常！请根据下方提示检查状态：" >&2
+  if [ "$STOPPED_OLD" -eq 1 ] && [ -f "${NACOS_HOME}/bin/startup.sh" ]; then
+    echo "若尚未切目录，可立即恢复老服务：export JAVA_HOME=${JAVA_HOME_PATH} && ${NACOS_HOME}/bin/startup.sh -m standalone" >&2
+  fi
+  echo "若已切目录且需回退，请执行：bash ${SCRIPT_DIR}/03_rollback.sh" >&2
+  echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
+}
+trap cleanup_on_err ERR
+
+echo ">>> [1/5] 停止现网 Nacos 2.0.3..."
+"${NACOS_HOME}/bin/shutdown.sh" || true
+for i in $(seq 1 20); do
+  if ! pgrep -f "${NACOS_HOME}/target/nacos-server.jar" >/dev/null 2>&1; then
+    echo "    旧版 Nacos 进程已退出 (${i}s)"
+    break
+  fi
+  sleep 1
+done
+if pgrep -f "${NACOS_HOME}/target/nacos-server.jar" >/dev/null 2>&1; then
+  echo "ERROR: 旧版 Nacos 进程在 20 秒内未退出，请人工检查后重试！" >&2
+  exit 1
+fi
+STOPPED_OLD=1
+
+for i in $(seq 1 10); do
+  if ! ss -tulpn | grep -qE ':(8848|9848|9849|7848) '; then
+    break
+  fi
+  sleep 1
+done
+if ss -tulpn | grep -qE ':(8848|9848|9849|7848) '; then
+  echo "ERROR: 端口 8848/9848/9849/7848 仍被占用，请检查后重试！" >&2
+  exit 1
+fi
+
+echo ">>> [2/5] 执行数据库增量 DDL（${DB_NAME}）..."
+export MYSQL_PWD="$DB_PASS"
+mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" < "$SQL_FILE"
+mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" -e "
+  SHOW TABLES LIKE 'config_info_gray';
+  SHOW COLUMNS FROM config_info LIKE 'encrypted_data_key';
+  SHOW COLUMNS FROM his_config_info LIKE 'ext_info';
+"
+unset MYSQL_PWD
+
+echo ">>> [3/5] 原子切换 Nacos 目录..."
+TS=$(date +%F_%H%M%S)
+OLD_BACKUP_PATH="/usr/local/nacos-2.0.3.bak.${TS}"
+mv "$NACOS_HOME" "$OLD_BACKUP_PATH"
+mv "$STAGING_DIR" "$NACOS_HOME"
+sed -i '/^OLD_BACKUP_PATH=/d' "$META_FILE"
+echo "OLD_BACKUP_PATH='${OLD_BACKUP_PATH}'" >> "$META_FILE"
+echo "    原目录已保留至: ${OLD_BACKUP_PATH}"
+
+echo ">>> [4/5] 启动 Nacos 2.5.5..."
+"${NACOS_HOME}/bin/startup.sh" -m standalone
+
+READY=0
+for i in $(seq 1 40); do
+  if curl -sf "http://127.0.0.1:8848/nacos/v1/console/health/readiness" >/dev/null 2>&1; then
+    echo "    本地健康检查就绪 (耗时约 $((i * 2)) 秒)"
+    READY=1
+    break
+  fi
+  sleep 2
+done
+
+if [ "$READY" -ne 1 ]; then
+  echo "ERROR: Nacos 2.5.5 在 80 秒内未就绪，请立即查看 ${NACOS_HOME}/logs/startup.log 与 nacos.log！" >&2
+  tail -n 40 "${NACOS_HOME}/logs/startup.log" || true
+  exit 1
+fi
+
+trap - ERR
+echo ">>> [5/5] 升级后状态核查（内网地址 ${INTERNAL_IP}）..."
+curl -sS -w " [HTTP=%{http_code}]\n" "http://${INTERNAL_IP}:8848/nacos/v1/console/health/readiness" || true
+ps aux | grep -i nacos | grep -v grep
+ss -tulpn | grep -E '8848|9848|9849'
+echo "当前已重连客户端数: $(ss -tnp | grep -E ':(8848|9848) ' | grep ESTAB | wc -l)"
+free -m
+echo "=================================================================="
+echo "升级完成！请通过内网地址登录控制台核对配置并抽检业务服务："
+echo "  控制台地址: http://${INTERNAL_IP}:8848/nacos"
+echo "  如需回滚  : bash ${SCRIPT_DIR}/03_rollback.sh"
+echo "=================================================================="
+```
+
+---
+
+### 4. `scripts/03_rollback.sh`（应急回滚脚本）
+
+> 注意细节：在 `set -euo pipefail` 模式下**不要直接 `source /etc/profile`**（CentOS 7 环境变量脚本中常含未定义变量导致 `unbound variable` 报错中断回滚），直接显式 `export JAVA_HOME` 启动最为稳妥。
+
+```bash
+#!/bin/bash
+# ==============================================================================
+# 应急回滚脚本：停止 Nacos 2.5.5 并切回原 Nacos 2.0.3 目录重启
+# ==============================================================================
+set -euo pipefail
+
+META_FILE="/root/.nacos_upgrade_latest_env"
+NACOS_HOME="/usr/local/nacos"
+INTERNAL_IP="<宿主机内网IP>"   # <--- 与 02 脚本保持一致
+
+if [ ! -f "$META_FILE" ]; then
+  echo "ERROR: 未找到 ${META_FILE}，无法自动定位原 2.0.3 备份目录" >&2
+  exit 1
+fi
+
+# shellcheck disable=SC1090
+source "$META_FILE"
+
+if [ -z "${OLD_BACKUP_PATH:-}" ] || [ ! -d "$OLD_BACKUP_PATH" ]; then
+  echo "ERROR: 未找到原 2.0.3 备份目录: ${OLD_BACKUP_PATH:-<空>}" >&2
+  exit 1
+fi
+
+echo "=================================================================="
+echo "即将回滚至 Nacos 2.0.3："
+echo "  - 恢复目录 : ${OLD_BACKUP_PATH} -> ${NACOS_HOME}"
+echo "  - 数据库   : 若发生数据异常，请使用升级前手工备份的快照/SQL 进行还原"
+echo "=================================================================="
+read -rp "确认回滚程序目录并重启 2.0.3 请输入 YES: " CONFIRM
+if [ "$CONFIRM" != "YES" ]; then
+  echo "已取消。"
+  exit 0
+fi
+
+echo ">>> [1/3] 停止当前 Nacos 2.5.5..."
+"${NACOS_HOME}/bin/shutdown.sh" || true
+for i in $(seq 1 15); do
+  if ! pgrep -f "${NACOS_HOME}/target/nacos-server.jar" >/dev/null 2>&1; then
+    echo "    Nacos 2.5.5 已停止 (${i}s)"
+    break
+  fi
+  sleep 1
+done
+if pgrep -f "${NACOS_HOME}/target/nacos-server.jar" >/dev/null 2>&1; then
+  echo "ERROR: 当前 Nacos 进程未退出，请人工确认后重试！" >&2
+  exit 1
+fi
+
+echo ">>> [2/3] 切回原 Nacos 2.0.3 目录并启动..."
+TS=$(date +%F_%H%M%S)
+mv "$NACOS_HOME" "/usr/local/nacos-2.5.5.failed.${TS}"
+mv "$OLD_BACKUP_PATH" "$NACOS_HOME"
+
+export JAVA_HOME="${JAVA_HOME_PATH}"
+export PATH="${JAVA_HOME}/bin:${PATH}"
+"${NACOS_HOME}/bin/startup.sh" -m standalone
+
+echo ">>> [3/3] 等待 2.0.3 就绪..."
+for i in $(seq 1 30); do
+  if curl -sf "http://127.0.0.1:8848/nacos/v1/console/health/readiness" >/dev/null 2>&1; then
+    echo "    回滚后 Nacos 2.0.3 已就绪！内网控制台: http://${INTERNAL_IP}:8848/nacos"
+    exit 0
+  fi
+  sleep 2
+done
+echo "WARN: 60 秒内未检测到就绪响应，请立即检查 ${NACOS_HOME}/logs/start.out" >&2
+tail -n 30 "${NACOS_HOME}/logs/start.out" || true
+exit 1
+```
+
