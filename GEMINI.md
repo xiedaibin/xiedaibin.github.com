@@ -7,7 +7,7 @@
 - **操作安全**：严禁在未授权的情况下提交敏感信息，所有 Git 提交需符合语义化规范。
 
 ## 2. 项目定位
-本项目是 **xiedaibin 的个人技术博客**（`https://19920625.xyz`），基于 Jekyll 4 + **Chirpy (`jekyll-theme-chirpy`)** 主题构建，并通过 GitHub Actions 自动部署至 GitHub Pages。
+本项目是 **xiedaibin 的个人技术博客**（`https://xiebinn.us.ci`），基于 Jekyll 4 + **Chirpy (`jekyll-theme-chirpy`)** 主题构建，并通过 GitHub Actions 自动部署至 GitHub Pages。
 
 ## 3. 博客发布标准 (Mandatory)
 

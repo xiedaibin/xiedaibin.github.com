@@ -1,6 +1,6 @@
 # XDB's Blog
 
-记录生活，记录感悟 —— 谢代彬的个人技术博客（[https://19920625.xyz](https://19920625.xyz)）。
+记录生活，记录感悟 —— 谢代彬的个人技术博客（[https://xiebinn.us.ci](https://xiebinn.us.ci)）。
 
 本项目使用 **Jekyll 4** 与 [**Chirpy (`jekyll-theme-chirpy`)**](https://github.com/cotes2020/jekyll-theme-chirpy) 主题构建，并通过 GitHub Actions 自动构建部署至 GitHub Pages。
 
