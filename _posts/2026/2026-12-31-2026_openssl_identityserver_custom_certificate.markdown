@@ -9,9 +9,21 @@ tags: [OpenSSL, IdentityServer, SSL, X509, PFX, Windows]
 
 ---
 
-## 一、下载并安装 OpenSSL
+## 一、准备 OpenSSL 环境
 
-首先前往官网下载 Windows 版 OpenSSL（本文使用 **Win64 OpenSSL 1.1** 版本）：
+### 方式一：直接使用 Git Bash（推荐，免单独安装）
+
+如果本机已经安装了 Git（Git for Windows），其内置环境已经自带 OpenSSL，**无需单独下载安装**。直接打开 **Git Bash**，输入以下命令确认可用后即可直接操作：
+
+```bash
+openssl version
+```
+
+> **提示**：在 Git Bash 中执行交互式 `openssl` 命令时，如果遇到输入提示未立即显示或键盘交互异常，可在命令前加上 `winpty` 执行（例如 `winpty openssl req ...`）。
+
+### 方式二：单独下载安装 Windows 版 OpenSSL
+
+若未安装 Git 或需要使用独立版本，可前往官网下载 Windows 版 OpenSSL（本文原测试使用 **Win64 OpenSSL 1.1** 版本）：
 
 - 下载地址：[Win32/Win64 OpenSSL](https://slproweb.com/products/Win32OpenSSL.html)
 
@@ -21,7 +33,7 @@ tags: [OpenSSL, IdentityServer, SSL, X509, PFX, Windows]
 
 ## 二、生成私钥与 X.509 自签名证书
 
-打开 PowerShell 或 CMD，执行以下命令生成 2048 位 RSA 私钥（`cas.identityserver.key`）和有效期为 365 天的自签名证书（`cas.identityserver.cer`）：
+打开 Git Bash、PowerShell 或 CMD，执行以下命令生成 2048 位 RSA 私钥（`cas.identityserver.key`）和有效期为 365 天的自签名证书（`cas.identityserver.cer`）：
 
 ```bash
 openssl req -newkey rsa:2048 -nodes -keyout cas.identityserver.key -x509 -days 365 -out cas.identityserver.cer
